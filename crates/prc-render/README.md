@@ -31,7 +31,9 @@ orbit.camera(&Bounds, nav::reach(&[WorldMesh], &Bounds), aspect) -> Result<Camer
 - Opaque triangles are drawn first, then translucent ones blended over them; alpha 0 is not drawn.
 - `Lighting::Headlight` (default) shades by the angle to the view direction; `Lighting::Unlit` draws flat colour.
 - Perspective triangles are clipped at a near plane 1/10,000 of the eye-to-target distance from the eye; orthographic views are not clipped.
-- `MAX_RENDER_PIXELS` (2^24, about 16 MP) bounds the image: at most 64 MB of RGBA plus 128 MB of depth.
+- `MAX_RENDER_PIXELS` (2^24, about 16 MP) bounds the image. Native builds use up to eight workers and
+  wasm32 uses one. The opaque layers share a 256 MiB budget for RGBA and depth (4 + 8 bytes per pixel).
+  Translucent workers share one image and charge only their own rows to the work budget.
   `MAX_ASSEMBLED_TRIANGLES` and `MAX_ASSEMBLED_VERTICES` (2^24 each) bound one `assemble` call. `MAX_RENDER_WORK` (2^31) bounds
   the pixel centres one `render` tests, summed over each triangle's clipped bounding box; past it the render returns
   `RenderError::TooMuchWork`. That is still seconds of CPU at the top, so callers on a UI thread should render small or off-thread.

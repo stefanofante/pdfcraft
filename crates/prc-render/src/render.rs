@@ -4,11 +4,10 @@
 //! producer's winding is not trusted to face outward.
 
 use crate::WorldMesh;
-use crate::raster::{Target, View, ViewCorner, at};
+use crate::raster::{Target, View, ViewCorner, WorkPool, at};
 use crate::vec3::{cross, dot, length, normalize, scale, span, sub, unit_cross};
 use craft_prc::TriangleMesh;
 use std::ops::Range;
-use std::sync::atomic::AtomicU64;
 
 /// The largest image [`render`] draws, in pixels (width × height).
 pub const MAX_RENDER_PIXELS: u64 = 16 * 1024 * 1024;
@@ -393,14 +392,15 @@ fn render_in(meshes: &[WorldMesh], camera: &Camera, options: &RenderOptions, wor
     let scene = Scene { eye: camera.eye, basis: camera.basis()?, view, lighting: options.lighting };
     let [r, g, b] = options.colour;
     let colour_of = |m: &WorldMesh, t: usize| m.colour_of(t).unwrap_or([r, g, b, 255]);
-    let pool = AtomicU64::new(MAX_RENDER_WORK);
+
     let layer = || (options.background.repeat(pixels), vec![f64::NEG_INFINITY; pixels]);
     // Opaque triangles, in order, shared out over workers that each draw a run of them into
     // their own layer; the layers are then merged in the same order.
     let total: usize = meshes.iter().map(|m| m.mesh.triangles.len()).sum();
     let runs = split(total, workers(total, pixels));
+    let pool = WorkPool::new(MAX_RENDER_WORK, workers(total, 0));
     let draw_run = |run: Range<usize>, (rgba, depth): &mut (Vec<u8>, Vec<f64>)| -> Result<(), RenderError> {
-        let mut target = Target { perspective, width, height, rgba, depth, work: 0, pool: Some(&pool), rows: 0..height };
+        let mut target = Target { perspective, width, height, rgba, depth, work: pool.worker(), rows: 0..height };
         for (m, t) in triangles(meshes, run) {
             let colour = colour_of(m, t);
             if colour[3] == 255 {
@@ -439,7 +439,7 @@ fn render_in(meshes: &[WorldMesh], camera: &Camera, options: &RenderOptions, wor
         }
         let draw_band = |(rows, rgba, depth): &mut (Range<usize>, &mut [u8], &mut [f64])| -> Result<(), RenderError> {
             let rows = u32::try_from(rows.start).unwrap_or(0)..u32::try_from(rows.end).unwrap_or(0);
-            let mut target = Target { perspective, width, height, rgba, depth, work: 0, pool: Some(&pool), rows };
+            let mut target = Target { perspective, width, height, rgba, depth, work: pool.worker(), rows };
             for m in meshes {
                 for t in (0..m.mesh.triangles.len()).filter(|&t| translucent(m, t)) {
                     scene.draw(&mut target, &m.mesh, t, colour_of(m, t))?;
@@ -503,9 +503,23 @@ where
     #[cfg(not(target_arch = "wasm32"))]
     if jobs.len() > 1 {
         return std::thread::scope(|s| {
-            let handles: Vec<_> = jobs.iter_mut().map(|job| s.spawn(move || work(job))).collect();
-            // A worker that panicked has drawn nothing usable: the frame is refused as too much work.
-            handles.into_iter().map(|h| h.join().unwrap_or(Err(RenderError::TooMuchWork))).collect::<Result<Vec<()>, _>>().map(|_| ())
+            // Refuse the frame if a worker cannot start or panics. Join every worker even
+            // after an earlier error so no outstanding panic escapes the scope.
+            let mut handles = Vec::with_capacity(jobs.len());
+            let mut result = Ok(());
+            for job in jobs {
+                match std::thread::Builder::new().spawn_scoped(s, move || work(job)) {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => {
+                        result = Err(RenderError::TooMuchWork);
+                        break;
+                    }
+                }
+            }
+            for handle in handles {
+                result = result.and(handle.join().unwrap_or(Err(RenderError::TooMuchWork)));
+            }
+            result
         });
     }
     jobs.iter_mut().try_for_each(work)

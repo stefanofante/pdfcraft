@@ -436,3 +436,11 @@ fn drawing_on_several_cores_gives_the_same_picture_as_on_one() {
         }
     }
 }
+
+#[test]
+fn workers_can_spend_unequal_shares_of_one_allowance() {
+    let pool = WorkPool::new(1000, 4);
+    let mut costs = [1, 150, 349, 500];
+    each_in_parallel(&mut costs, &|cost| pool.worker().charge(*cost)).unwrap();
+    assert_eq!(pool.worker().charge(1), Err(RenderError::TooMuchWork));
+}

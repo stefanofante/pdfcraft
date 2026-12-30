@@ -3,7 +3,7 @@
 use crate::render::{Camera, Projection, RenderError};
 use crate::vec3::{length, sub};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// One view-space corner: x, y, z (z along the view direction), then its red, green and blue shade.
 pub(crate) type ViewCorner = [f64; 6];
@@ -123,6 +123,67 @@ fn first(a: &ViewCorner, b: &ViewCorner) -> bool {
     a.iter().zip(b).take(3).map(|(p, q)| p.total_cmp(q)).find(|o| o.is_ne()).is_none_or(std::cmp::Ordering::is_lt)
 }
 
+/// Separate counters avoid contention when many workers draw small triangles.
+#[repr(align(64))]
+struct Share(AtomicU64);
+
+/// One allowance for the entire frame, including both passes. Each worker starts on
+/// a different share and can draw from all the others when its own runs out.
+pub(crate) struct WorkPool {
+    shares: Vec<Share>,
+    next: AtomicUsize,
+}
+
+impl WorkPool {
+    pub(crate) fn new(total: u64, workers: usize) -> Self {
+        let n = workers.max(1) as u64;
+        let shares = (0..n).map(|i| Share(AtomicU64::new(total / n + u64::from(i < total % n)))).collect();
+        Self { shares, next: AtomicUsize::new(0) }
+    }
+
+    pub(crate) fn worker(&self) -> Work<'_> {
+        Work { shares: &self.shares, index: self.next.fetch_add(1, Ordering::Relaxed) % self.shares.len() }
+    }
+
+    #[cfg(test)]
+    fn left(&self) -> u64 {
+        self.shares.iter().map(|s| s.0.load(Ordering::Relaxed)).sum()
+    }
+}
+
+pub(crate) struct Work<'a> {
+    shares: &'a [Share],
+    index: usize,
+}
+
+impl Work<'_> {
+    pub(crate) fn charge(&mut self, mut cost: u64) -> Result<(), RenderError> {
+        // Until the frame fails, shares only shrink. One circuit visits all available credit.
+        let requested = cost;
+        for _ in 0..self.shares.len() {
+            let Some(Share(counter)) = self.shares.get(self.index) else { break };
+            let mut left = counter.load(Ordering::Relaxed);
+            while left > 0 {
+                let taken = left.min(cost);
+                match counter.compare_exchange_weak(left, left - taken, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) if cost == taken => return Ok(()),
+                    Ok(_) => {
+                        cost -= taken;
+                        break;
+                    }
+                    Err(now) => left = now,
+                }
+            }
+            self.index = (self.index + 1) % self.shares.len();
+        }
+        // No part of a rejected box is drawn. A failed charge aborts the frame.
+        if let Some(Share(counter)) = self.shares.get(self.index) {
+            counter.fetch_add(requested - cost, Ordering::Relaxed);
+        }
+        Err(RenderError::TooMuchWork)
+    }
+}
+
 /// The image being drawn: `rgba` holds `width * height` straight-RGBA pixels and `depth` their
 /// depth keys, row by row from the top.
 pub(crate) struct Target<'b> {
@@ -132,17 +193,11 @@ pub(crate) struct Target<'b> {
     pub(crate) height: u32,
     pub(crate) rgba: &'b mut [u8],
     pub(crate) depth: &'b mut [f64],
-    /// Pixel centres the fills may still test.
-    pub(crate) work: u64,
-    /// A work allowance shared with other targets drawing the same image, which [`Self::work`]
-    /// draws from when it runs short.
-    pub(crate) pool: Option<&'b AtomicU64>,
+    /// Pixel centres that all workers drawing this frame may still test.
+    pub(crate) work: Work<'b>,
     /// The image rows this target holds and draws; `rgba` and `depth` start at the first.
     pub(crate) rows: Range<u32>,
 }
-
-/// How much work a target takes from a shared pool at a time.
-const WORK_CHUNK: u64 = 1 << 20;
 
 impl Target<'_> {
     /// Fill the screen triangle of `corners` with straight-RGBA `colour`, depth-tested at pixel
@@ -161,10 +216,13 @@ impl Target<'_> {
         let Some((x0, x1, y0, y1)) = self.bounds(&corners) else {
             return Ok(());
         };
-        let span = |lo: u32, hi: u32| u64::from(hi.saturating_sub(lo)).saturating_add(1);
-        self.charge(span(x0, x1).saturating_mul(span(y0, y1)))?;
-        // Only this target's rows are drawn: a band of the image, when it is drawn in bands.
+        // Translucent workers visit the same triangles. Charge each row to its band only.
+        if y1 < self.rows.start || y0 >= self.rows.end {
+            return Ok(());
+        }
         let (y0, y1) = (y0.max(self.rows.start), y1.min(self.rows.end.saturating_sub(1)));
+        let span = |lo: u32, hi: u32| u64::from(hi.saturating_sub(lo)).saturating_add(1);
+        self.work.charge(span(x0, x1).saturating_mul(span(y0, y1)))?;
         let lines = edges.map(|(from, to)| Line::new(from, to, area));
         let flat = (a.shade == b.shade && b.shade == c.shade).then_some(a.shade);
         // Each corner's key, and its shade weighted for interpolation, once per triangle.
@@ -213,31 +271,6 @@ impl Target<'_> {
             }
         }
         Ok(())
-    }
-
-    /// Take `cost` from [`Self::work`], topping it up from [`Self::pool`] when short.
-    fn charge(&mut self, cost: u64) -> Result<(), RenderError> {
-        if let Some(rest) = self.work.checked_sub(cost) {
-            self.work = rest;
-            return Ok(());
-        }
-        let needed = cost - self.work;
-        let pool = self.pool.ok_or(RenderError::TooMuchWork)?;
-        let mut left = pool.load(Ordering::Relaxed);
-        loop {
-            if left < needed {
-                return Err(RenderError::TooMuchWork);
-            }
-            let taken = needed.max(WORK_CHUNK).min(left);
-            match pool.compare_exchange_weak(left, left - taken, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => {
-                    // `taken` covers what `work` lacked, so this doesn't underflow.
-                    self.work = taken - needed;
-                    return Ok(());
-                }
-                Err(now) => left = now,
-            }
-        }
     }
 
     /// The pixel rows and columns `corners` may cover, clipped to the image; `None` when off it.
@@ -449,7 +482,8 @@ mod tests {
     #[test]
     fn a_pixel_on_an_edge_two_triangles_share_is_blended_once() {
         let (mut rgba, mut depth) = (vec![0; 64], vec![f64::NEG_INFINITY; 16]);
-        let mut t = Target { perspective: false, width: 4, height: 4, rgba: &mut rgba, depth: &mut depth, work: u64::MAX, pool: None, rows: 0..4 };
+        let pool = WorkPool::new(u64::MAX, 1);
+        let mut t = Target { perspective: false, width: 4, height: 4, rgba: &mut rgba, depth: &mut depth, work: pool.worker(), rows: 0..4 };
         let [a, b, c, d] = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)].map(|(x, y)| corner(x, y, 1.0, 1.0));
         t.fill([a, b, c], [255, 0, 0, 128]).unwrap();
         t.fill([a, c, d], [255, 0, 0, 128]).unwrap();
@@ -462,7 +496,8 @@ mod tests {
     #[test]
     fn a_perspective_shade_is_interpolated_on_the_surface_not_the_screen() {
         let (mut rgba, mut depth) = (vec![0; 64], vec![f64::NEG_INFINITY; 16]);
-        let mut t = Target { perspective: true, width: 4, height: 4, rgba: &mut rgba, depth: &mut depth, work: u64::MAX, pool: None, rows: 0..4 };
+        let pool = WorkPool::new(u64::MAX, 1);
+        let mut t = Target { perspective: true, width: 4, height: 4, rgba: &mut rgba, depth: &mut depth, work: pool.worker(), rows: 0..4 };
         // The x = 4 corner is three times as far away as the others, and the only lit one.
         t.fill([corner(0.0, 0.0, 1.0, 0.0), corner(4.0, 0.0, 1.0 / 3.0, 1.0), corner(0.0, 4.0, 1.0, 0.0)], [240, 240, 240, 255]).unwrap();
         // At screen (1.5, 0.5) the weights are 0.5, 0.375, 0.125: on the surface the far corner
@@ -471,14 +506,60 @@ mod tests {
     }
 
     #[test]
+    fn translucent_bands_charge_only_the_rows_they_draw() {
+        let allowance = WorkPool::new(8, 1);
+        let mut band = Target {
+            perspective: false,
+            width: 4,
+            height: 4,
+            rgba: &mut [0; 32],
+            depth: &mut [f64::NEG_INFINITY; 8],
+            work: allowance.worker(),
+            rows: 2..4,
+        };
+        let red = [255, 0, 0, 128];
+        let above = [corner(0.0, 0.0, 1.0, 1.0), corner(4.0, 0.0, 1.0, 1.0), corner(0.0, 1.0, 1.0, 1.0)];
+        band.fill(above, red).unwrap();
+        assert_eq!(allowance.left(), 8);
+        let across = [above[0], above[1], corner(0.0, 4.0, 1.0, 1.0)];
+        band.fill(across, red).unwrap();
+        assert!(band.rgba.chunks_exact(4).any(|p| p == red));
+        assert_eq!(allowance.left(), 0);
+        assert_eq!(band.fill(across, red), Err(RenderError::TooMuchWork));
+    }
+
+    #[test]
+    fn workers_share_the_last_pixels_of_the_allowance() {
+        let pool = WorkPool::new(32, 3);
+        let tri = [corner(0.0, 0.0, 1.0, 1.0), corner(4.0, 0.0, 1.0, 1.0), corner(0.0, 4.0, 1.0, 1.0)];
+        let draw = || {
+            let mut worker = Target {
+                perspective: false,
+                width: 4,
+                height: 4,
+                rgba: &mut [0; 64],
+                depth: &mut [f64::NEG_INFINITY; 16],
+                work: pool.worker(),
+                rows: 0..4,
+            };
+            worker.fill(tri, [255, 0, 0, 255])
+        };
+        // Each worker covers 16 pixel centres. The first must leave enough for the second.
+        assert_eq!(draw(), Ok(()));
+        assert_eq!(draw(), Ok(()));
+        assert_eq!(draw(), Err(RenderError::TooMuchWork));
+    }
+
+    #[test]
     fn fills_stop_when_the_work_allowance_is_spent() {
         let (mut rgba, mut depth) = (vec![0; 64], vec![f64::NEG_INFINITY; 16]);
+        let allowance = WorkPool::new(40, 1);
         // Each fill's box is the whole 4x4 image: 16 pixel centres.
-        let mut t = Target { perspective: false, width: 4, height: 4, rgba: &mut rgba, depth: &mut depth, work: 40, pool: None, rows: 0..4 };
+        let mut t = Target { perspective: false, width: 4, height: 4, rgba: &mut rgba, depth: &mut depth, work: allowance.worker(), rows: 0..4 };
         let tri = [corner(0.0, 0.0, 1.0, 1.0), corner(4.0, 0.0, 1.0, 1.0), corner(0.0, 4.0, 1.0, 1.0)];
         assert_eq!(t.fill(tri, [255, 0, 0, 255]), Ok(()));
         assert_eq!(t.fill(tri, [255, 0, 0, 255]), Ok(()));
         assert_eq!(t.fill(tri, [255, 0, 0, 255]), Err(RenderError::TooMuchWork));
-        assert_eq!(t.work, 8);
+        assert_eq!(allowance.left(), 8);
     }
 }
