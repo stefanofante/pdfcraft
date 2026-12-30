@@ -359,7 +359,7 @@ fn identification(doc: &Document, level: Level, f: &mut Findings) {
         (xmp::XMP_MM, "VersionID", &["xmpMM", "xapMM"]),
         (xmp::XMP_MM, "RenditionClass", &["xmpMM", "xapMM"]),
     ] {
-        if !xmp::property(&x, namespace, local, prefixes).is_some_and(|v| !v.trim().is_empty()) {
+        if xmp::property(&x, namespace, local, prefixes).is_none_or(|v| v.trim().is_empty()) {
             f.add(METADATA, "The metadata has no {}", Some(format!("{}:{local}", prefixes[0])), None, None);
         }
     }
