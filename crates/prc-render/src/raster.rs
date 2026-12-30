@@ -523,7 +523,7 @@ mod tests {
         assert_eq!(allowance.left(), 8);
         let across = [above[0], above[1], corner(0.0, 4.0, 1.0, 1.0)];
         band.fill(across, red).unwrap();
-        assert!(band.rgba.chunks_exact(4).any(|p| p == red));
+        assert!(band.rgba.as_chunks::<4>().0.contains(&red));
         assert_eq!(allowance.left(), 0);
         assert_eq!(band.fill(across, red), Err(RenderError::TooMuchWork));
     }
