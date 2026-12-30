@@ -438,6 +438,16 @@ fn drawing_on_several_cores_gives_the_same_picture_as_on_one() {
 }
 
 #[test]
+fn a_tie_between_two_workers_keeps_the_earlier_triangle() {
+    // Two squares in the same place, in different colours: every pixel is a depth tie, and with
+    // two workers each square is drawn into its own layer.
+    let meshes = [painted(quad(0.0, 1.0, 0.3), Some([200, 0, 0, 255])), painted(quad(0.0, 1.0, 0.3), Some([0, 0, 200, 255]))];
+    let one = render_in(&meshes, &ortho(4.0), &small(), Some(1)).unwrap();
+    assert!(pixel(&one, 20, 20)[0] > pixel(&one, 20, 20)[2], "the first square shows");
+    assert_eq!(render_in(&meshes, &ortho(4.0), &small(), Some(2)).unwrap(), one);
+}
+
+#[test]
 fn workers_can_spend_unequal_shares_of_one_allowance() {
     let pool = WorkPool::new(1000, 4);
     let mut costs = [1, 150, 349, 500];
