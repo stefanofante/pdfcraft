@@ -16,6 +16,8 @@ place(&TriangleMesh, &Matrix, colour, triangle_colours) -> WorldMesh
 Camera::fit(&Bounds, direction, up, perspective, aspect) / Camera::fit_meshes(&[WorldMesh], ...)
 Camera::from_view(c2w, center_of_orbit, ViewLens, annotation_size, fallback) // a PDF 3D view's camera (§13.6.4)
 render(&[WorldMesh], &Camera, &RenderOptions) -> Result<Image, RenderError>
+render_look(&[WorldMesh], &Camera, &RenderOptions, &Look) -> Result<Frame, RenderError>
+frame.mesh_at(x, y) -> Option<usize>
 nav::Orbit::named(NamedView, perspective, Upright) / nav::Orbit::looking(direction, up, perspective)
 orbit.turn(yaw, pitch) / pan_by([right, up]) / zoom_at(&Bounds, reach, aspect, factor, [right, up]) / anchor_at(&Camera, point) / centre_on / refit
 orbit.camera(&Bounds, nav::reach(&[WorldMesh], &Bounds), aspect) -> Result<Camera, RenderError>
@@ -31,9 +33,11 @@ orbit.camera(&Bounds, nav::reach(&[WorldMesh], &Bounds), aspect) -> Result<Camer
 - Opaque triangles are drawn first, then translucent ones blended over them; alpha 0 is not drawn.
 - `Lighting::Headlight` (default) shades by the angle to the view direction; `Lighting::Unlit` draws flat colour.
 - Perspective triangles are clipped at a near plane 1/10,000 of the eye-to-target distance from the eye; orthographic views are not clipped.
+- `Look` controls visibility, highlighting and a section plane. The frame maps pixels to mesh indices.
+  A mesh's optional `placement` identifies its placement in the PRC assembly.
 - `MAX_RENDER_PIXELS` (2^24, about 16 MP) bounds the image. Native builds use up to eight workers and
-  wasm32 uses one. The opaque layers share a 256 MiB budget for RGBA and depth (4 + 8 bytes per pixel).
-  Translucent workers share one image and charge only their own rows to the work budget.
+  wasm32 uses one. The opaque layers share a 256 MiB budget for RGBA, depth and mesh IDs (4 + 8 + 4 bytes
+  per pixel). Translucent workers share one image and charge only their own rows to the work budget.
   `MAX_ASSEMBLED_TRIANGLES` and `MAX_ASSEMBLED_VERTICES` (2^24 each) bound one `assemble` call. `MAX_RENDER_WORK` (2^31) bounds
   the pixel centres one `render` tests, summed over each triangle's clipped bounding box; past it the render returns
   `RenderError::TooMuchWork`. That is still seconds of CPU at the top, so callers on a UI thread should render small or off-thread.
